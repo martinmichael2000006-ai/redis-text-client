@@ -1,0 +1,206 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Redis-Style Text Client</title>
+<style>
+:root{--bg:#eef1f6;--card:#fff;--ink:#1b2433;--mute:#667085;--line:#dde2ea;--brand:#c0392b;--ok:#12805c;--dark:#111827}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--ink);font:14px/1.4 system-ui,Segoe UI,sans-serif}
+header{background:var(--dark);color:#fff;padding:14px 20px;display:flex;justify-content:space-between;align-items:center;gap:12px;flex-wrap:wrap}
+h1{font-size:18px;margin:0}h1 b{color:#ff6b5b}
+#status{padding:4px 12px;border-radius:99px;background:#3b1d1d;color:#ffb4ab;font-weight:600;font-size:13px}
+#status.on{background:#12382c;color:#7ee2b8}
+main{max-width:980px;margin:auto;padding:16px}
+section{background:var(--card);border:1px solid var(--line);border-radius:10px;padding:14px;margin-bottom:14px;box-shadow:0 1px 2px #0001}
+h2{font-size:12px;letter-spacing:.06em;text-transform:uppercase;color:var(--mute);margin:0 0 10px}
+.row{display:flex;gap:8px;flex-wrap:wrap;align-items:end}
+label{display:flex;flex-direction:column;gap:3px;color:var(--mute);font-size:12px}
+input,button,textarea{font:inherit;padding:7px 11px;border:1px solid var(--line);border-radius:7px;background:#fff;color:var(--ink)}
+input:focus,textarea:focus{outline:2px solid #c0392b55;border-color:var(--brand)}
+input.s{width:90px}
+button{cursor:pointer;transition:.12s}
+button:hover:not(:disabled){border-color:var(--brand);color:var(--brand)}
+button:disabled{opacity:.4;cursor:default}
+button.main{background:var(--brand);border-color:var(--brand);color:#fff;font-weight:600}
+button.main:hover:not(:disabled){background:#a5301f;color:#fff}
+.grp{display:flex;gap:6px;flex-wrap:wrap;align-items:center;margin-bottom:8px}
+.grp span{width:70px;color:var(--mute);font-size:12px;font-weight:600}
+.grp button{padding:4px 10px;font:13px ui-monospace,Consolas,monospace;background:#f7f8fb}
+.grp button.danger{color:#b42318;border-color:#f3c1bb}
+textarea{font:13px ui-monospace,Consolas,monospace;width:100%;resize:vertical}
+#line{flex:1;min-width:200px;font:14px ui-monospace,Consolas,monospace}
+#log{height:360px;overflow:auto;background:#0f1623;color:#e6e9ef;border-radius:8px;padding:12px;font:13px ui-monospace,Consolas,monospace;white-space:pre-wrap;overflow-wrap:anywhere}
+#log div{padding:1px 0}.cmd{color:#7cc4ff;margin-top:8px}.err{color:#ff9d94}.info{color:#9aa5b8}
+.head{display:flex;justify-content:space-between;align-items:center;margin-bottom:8px}.head h2{margin:0}
+.head button{padding:3px 10px;font-size:12px}
+</style>
+</head>
+<body>
+<header><h1>Redis-Style <b>Text Client</b></h1><span id="status" role="status">Disconnected</span></header>
+<main>
+<section>
+  <h2>Connection</h2>
+  <form id="conn" class="row">
+    <label>Host<input id="host" value="127.0.0.1" required></label>
+    <label>Port<input id="port" class="s" type="number" min="1" max="65535" value="6379" required></label>
+    <label>Timeout (s)<input id="timeout" class="s" type="number" min="0.1" max="3600" step="0.1" value="3" required></label>
+    <label>Retries<input id="retries" class="s" type="number" min="0" max="100" value="5" title="Reconnect attempts after the connection is lost (0 = off)"></label>
+    <label>User<input id="username" class="s" autocomplete="off" placeholder="optional"></label>
+    <label>Password<input id="password" class="s" type="password" autocomplete="new-password" placeholder="optional"></label>
+    <button class="main">Connect</button>
+    <button type="button" id="disc" disabled>Disconnect</button>
+  </form>
+</section>
+<section>
+  <h2>Commands <small style="text-transform:none;letter-spacing:0">(click to run)</small></h2>
+  <div id="quick"></div>
+  <form id="send" class="row" style="margin-top:12px">
+    <input id="line" aria-label="Command" placeholder='Or type your own: SET name "Ali Hassan"' autocomplete="off">
+    <button class="main" id="go">Send</button>
+  </form>
+</section>
+<section>
+  <h2>Pipelining <small style="text-transform:none;letter-spacing:0">(click an example to run it as one batch)</small></h2>
+  <div class="grp" id="presets"></div>
+  <textarea id="batch" rows="4" aria-label="Commands, one per line" placeholder="One command per line, sent all at once"></textarea>
+  <div class="row" style="margin-top:8px">
+    <button type="button" class="main" id="pipe">Send as pipeline</button>
+    <label style="flex-direction:row;align-items:center;gap:6px;margin-left:auto">Benchmark
+      <input id="count" class="s" type="number" min="1" max="100000" value="1000" aria-label="Number of commands"> commands</label>
+    <button type="button" id="bench">One by one vs pipelined</button>
+  </div>
+</section>
+<section>
+  <div class="head"><h2>Output</h2><button type="button" id="clear">Clear</button></div>
+  <div id="log" aria-live="polite"></div>
+</section>
+</main>
+<script>
+const $ = id => document.getElementById(id);
+const history = []; let pos = 0, busy = false, connected = false;
+
+// Ready-made buttons: [group, [commands]]. A "!" prefix marks a risky command.
+const GROUPS = [
+  ['Server',  ['PING','ECHO hello','DBSIZE','KEYS *','!FLUSHDB']],
+  ['Strings', ['SET name "Ali Hassan"','GET name','SET temp 10 EX 30','TTL temp','EXISTS name','EXPIRE name 60','DEL name']],
+  ['Counter', ['SET counter 0','INCR counter','DECR counter','GET counter']],
+  ['Lists',   ['RPUSH fruits apple banana','LPUSH fruits kiwi','LRANGE fruits 0 -1']],
+  ['Errors',  ['BADCMD','GET','DEBUG-SLEEP 5']],
+];
+const PRESETS = {
+  'Counter': 'SET a 0\nINCR a\nINCR a\nINCR a\nGET a',
+  'Strings': 'SET name "Ali Hassan"\nSET city Cairo\nGET name\nGET city\nKEYS *',
+  'Lists':   'RPUSH colors red green\nLPUSH colors blue\nLRANGE colors 0 -1\nDBSIZE',
+  'With an error': 'SET a 1\nBADCMD\nGET a',
+};
+
+function add(text, cls) {
+  const div = document.createElement('div');
+  div.className = cls || ''; div.textContent = text;
+  $('log').append(div); $('log').scrollTop = $('log').scrollHeight;
+}
+function render() {
+  for (const id of ['go','pipe','bench','disc']) $(id).disabled = busy || !connected;
+  document.querySelectorAll('#quick button,#presets button').forEach(b => b.disabled = busy || !connected);
+  $('conn').querySelector('.main').disabled = busy;
+}
+function showStatus(target, note) {
+  $('status').textContent = note || (connected ? 'Connected' + (target ? ' to ' + target : '') : 'Disconnected');
+  $('status').className = connected ? 'on' : '';
+}
+async function api(path, body) {
+  busy = true; render(); $('status').textContent = 'Working…';
+  let r;
+  try {
+    const res = await fetch('/api/' + path, {method:'POST',
+      headers:{'Content-Type':'application/json'}, body:JSON.stringify(body || {})});
+    r = await res.json();
+  } catch (e) {
+    r = {ok:false, text:'GUI server is not reachable', connected:false};
+  }
+  busy = false;
+  if ('connected' in r) connected = r.connected;
+  showStatus(r.target, '');
+  render();
+  add(r.text + (r.ms !== undefined ? '   [' + r.ms + ' ms]' : ''), r.ok ? (path === 'command' ? '' : 'info') : 'err');
+}
+function run(line) {
+  if (busy || !connected) return;
+  history.push(line); pos = history.length;
+  add('> ' + (/^auth\b/i.test(line) ? 'AUTH ****' : line), 'cmd');
+  api('command', {line});
+}
+function pipeline(lines) {
+  if (busy || !connected) return;
+  if (!lines.trim()) { add('type some commands first, one per line', 'err'); return; }
+  add('> pipeline: ' + lines.trim().split('\n').filter(l => l.trim()).length + ' commands in one batch', 'cmd');
+  api('pipeline', {lines});
+}
+$('conn').onsubmit = e => {
+  e.preventDefault();
+  api('connect', {host:$('host').value, port:$('port').value,
+                  timeout:$('timeout').value, username:$('username').value,
+                  password:$('password').value, retries:$('retries').value});
+};
+$('send').onsubmit = e => {
+  e.preventDefault();
+  const line = $('line').value.trim();
+  if (!line) { add('type a command first', 'err'); return; }
+  $('line').value = ''; run(line);
+};
+$('pipe').onclick = () => pipeline($('batch').value);
+$('bench').onclick = () => {
+  add('> benchmark: ' + $('count').value + ' x INCR, one by one and then pipelined', 'cmd');
+  api('bench', {count: $('count').value});
+};
+$('disc').onclick = () => api('disconnect');
+$('clear').onclick = () => $('log').replaceChildren();
+$('line').onkeydown = e => {
+  if (e.key !== 'ArrowUp' && e.key !== 'ArrowDown') return;
+  e.preventDefault();
+  pos = Math.max(0, Math.min(history.length, pos + (e.key === 'ArrowUp' ? -1 : 1)));
+  $('line').value = history[pos] || '';
+};
+function button(parent, text, onclick, cls) {
+  const b = document.createElement('button');
+  b.type = 'button'; b.textContent = text; b.onclick = onclick;
+  if (cls) b.className = cls;
+  parent.append(b);
+}
+for (const [name, cmds] of GROUPS) {
+  const g = document.createElement('div'); g.className = 'grp';
+  g.innerHTML = '<span>' + name + '</span>';
+  for (const c of cmds) {
+    const risky = c[0] === '!', cmd = risky ? c.slice(1) : c;
+    button(g, cmd, () => (!risky || confirm('Run ' + cmd + '? It deletes every key.')) && run(cmd), risky ? 'danger' : '');
+  }
+  $('quick').append(g);
+}
+for (const [name, text] of Object.entries(PRESETS))
+  button($('presets'), name, () => { $('batch').value = text; pipeline(text); });
+
+// Reconnect progress: ask the server what the background reconnect is doing.
+let since = 0, polling = false;
+async function poll() {
+  if (busy || polling) return;
+  polling = true;
+  try {
+    const res = await fetch('/api/status', {method:'POST',
+      headers:{'Content-Type':'application/json'}, body:JSON.stringify({since})});
+    const r = await res.json();
+    if (busy) return;
+    if (r.events) r.events.forEach(e => add('[reconnect] ' + e, 'info'));
+    if (r.next < since) since = 0; else since = r.next;
+    if (connected !== r.connected || r.note) {
+      connected = r.connected; showStatus(r.target, r.note); render();
+    }
+  } catch (e) { /* GUI server not reachable; the next command will say so */ }
+  finally { polling = false; }
+}
+setInterval(poll, 800);
+render();
+</script>
+</body>
+</html>
